@@ -34,3 +34,4 @@ server/tablet-gist.local.json
 # Daily news issues carry local news; written each morning on this laptop, never committed.
 server/comics/daily-*.json
 /.idea/
+/docs/downloads/wake-latest-debug.apk
