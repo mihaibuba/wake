@@ -1,5 +1,7 @@
 package com.codex.waterrowerdiagnostic;
 
+import static com.codex.waterrowerdiagnostic.data.settings.Settings.PREFS_NAME;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
@@ -52,7 +54,8 @@ import com.codex.waterrowerdiagnostic.data.device.DemoRower;
 import com.codex.waterrowerdiagnostic.data.device.HandleSensor;
 import com.codex.waterrowerdiagnostic.data.device.HeartRateSensor;
 import com.codex.waterrowerdiagnostic.data.device.S4Protocol;
-import com.codex.waterrowerdiagnostic.ui.settings.ClockSettings;
+import com.codex.waterrowerdiagnostic.data.settings.Settings;
+import com.codex.waterrowerdiagnostic.ui.settings.ClockView;
 import com.codex.waterrowerdiagnostic.games.adventure.canyon.CanyonChaseGame;
 import com.codex.waterrowerdiagnostic.games.adventure.canyon.CanyonFlightGame;
 import com.codex.waterrowerdiagnostic.games.adventure.canyon.CoastFlightGame;
@@ -146,15 +149,14 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import com.codex.waterrowerdiagnostic.ui.settings.SettingsView;
 
 public class MainActivity extends Activity
         implements CoastFlightGame.Host, SpaceGame.Host, ScenePage.Host, HandleSensor.Listener, HeartRateSensor.Listener {
     private static final String ACTION_USB_PERMISSION =
             "com.codex.waterrowerdiagnostic.USB_PERMISSION";
     private static final String APP_NAME = "WAKE";
-    private static final String PREFS_NAME = "diagnostic-settings";
     private static final String PREF_SERVER_URL = "server-url";
-    private static final String PREF_STREAM = "stream-to-laptop";
     /**
      * Up to 3.28 the Cesium Ion token was cached here for Coast Flight's satellite maps. 3.29 draws
      * its own world and needs no token, so the cached one is deleted at startup and never fetched.
@@ -376,7 +378,8 @@ public class MainActivity extends Activity
     private int pieceBestPace;
     private int sessionPeakWatts;
     private TextView workValue;
-    private Button diagnosticsToggle;
+    private View settingsScreen;
+    private SettingsView settingsView;
     private LinearLayout diagnosticsPanel;
     private View diagnosticsScrim;
     private LinearLayout diagnosticsDrawer;
@@ -554,9 +557,6 @@ public class MainActivity extends Activity
     private int selectedBaud = 19200;
     private volatile String serverUrl = "";
     private volatile String lastS4Command = "";
-    private volatile boolean autoUpload = false;
-    private CheckBox streamCheckBox;
-    private TextView streamToggle;
     private volatile long lastRowingStatusUploadMs;
     private volatile long lastRawUploadMs;
     private volatile long droppedUploads;
@@ -690,10 +690,36 @@ public class MainActivity extends Activity
             public void updateReady(int versionCode, String versionName) {
                 runOnUiThread(() -> offerUpdate());
             }
+
+            @Override
+            public void updateCheckCompleted(int serverVersionCode, String serverVersionName,
+                                             boolean updateAvailable, boolean manual, String error) {
+                runOnUiThread(() -> {
+                    if (manual) {
+                        if (error != null) {
+                            toast("Update check failed: " + error);
+                            return;
+                        }
+                        String current = getVersion(true);
+                        String server;
+                        if (TextUtils.isEmpty(serverVersionName)){
+                            server = "version " + serverVersionCode;
+                        } else {
+                            server = serverVersionName + " (" + serverVersionCode + ")";
+                        }
+                        String comparison = " - current: " + current + "; laptop: " + server;
+                        if (updateAvailable){
+                            toast("Update available" + comparison);
+                        } else {
+                            toast("No update available" + comparison);
+                        }
+                    }
+                });
+            }
         });
         updater.onLaunch();
         if (getIntent() != null && getIntent().getBooleanExtra(AppUpdater.EXTRA_UPDATED, false)) {
-            toast("WAKE updated to " + BuildConfig.VERSION_NAME);
+            toast("WAKE updated to " + getVersion());
         }
         if (personalBests.getString("tour.done") == null) {
             personalBests.putString("tour.done", "1");
@@ -859,7 +885,6 @@ public class MainActivity extends Activity
         personalBests = profiles.activeRecords();
         sessionLog = SessionLog.forActiveProfile(this, profiles);
         profiles.addListener(this::onProfilesChanged);
-        autoUpload = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_STREAM, false);
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().remove(PREF_OLD_ION_TOKEN).apply();
         journeyLifetime = personalBests.get("journey.total", 0f);
         loadCalibration();
@@ -878,6 +903,7 @@ public class MainActivity extends Activity
         addDiagnosticsDrawer(frame);
 
         instrumentsScreen = buildInstruments();
+        settingsScreen = buildSettings();
         homeScreen = buildHome();
         showScreen(homeScreen);
         return frame;
@@ -1053,6 +1079,10 @@ public class MainActivity extends Activity
 
     private void showHome() {
         showScreen(homeScreen);
+    }
+
+    private void showSettings() {
+        showScreen(settingsScreen);
     }
 
     private void showInstruments() {
@@ -1286,14 +1316,11 @@ public class MainActivity extends Activity
         }
         header.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("  v" + BuildConfig.VERSION_NAME);
+        sub.setText("  v" + getVersion());
         sub.setTextSize(11);
         sub.setTextColor(getColorCompat(R.color.text_faint));
         header.addView(sub);
-        TextView homeClock = ClockSettings.createClock(this, 24);
-        homeClock.setOnClickListener(v ->
-                ClockSettings.showDialog(this, () ->
-                        ClockSettings.refreshClocks(this, getWindow().getDecorView())));
+        TextView homeClock = ClockView.createClock(this, 24);
         homeClock.setGravity(Gravity.CENTER);
         header.addView(homeClock, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         // Who is rowing: a dot in the rower's colour and their name, tap to switch or add.
@@ -1309,12 +1336,9 @@ public class MainActivity extends Activity
         TextView history = chip("HISTORY");
         history.setOnClickListener(v -> showHistory());
         header.addView(history);
-        TextView calibrate = chip("CALIBRATE");
-        calibrate.setOnClickListener(v -> openCalibrate());
-        header.addView(calibrate);
-        streamToggle = chip(autoUpload ? "STREAM ON" : "STREAM OFF");
-        streamToggle.setOnClickListener(v -> setStreaming(!autoUpload));
-        header.addView(streamToggle);
+        TextView settings = chip("SETTINGS");
+        settings.setOnClickListener(v -> showSettings());
+        header.addView(settings);
         TextView exit = new TextView(this);
         exit.setText("✕");
         exit.setTextSize(24);
@@ -1678,25 +1702,6 @@ public class MainActivity extends Activity
             pb.setText(shown);
         }
         refreshNewLookBadges();
-    }
-
-    /** Streaming costs CPU the graphics need; off by default, remembered when changed. */
-    private void setStreaming(boolean on) {
-        autoUpload = on;
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(PREF_STREAM, on).apply();
-        if (streamCheckBox != null && streamCheckBox.isChecked() != on) {
-            streamCheckBox.setChecked(on);
-        }
-        if (streamToggle != null) {
-            streamToggle.setText(on ? "STREAM ON" : "STREAM OFF");
-        }
-        log("Streaming to laptop " + (on ? "on" : "off"));
-    }
-
-    private String streamLabel() {
-        return autoUpload
-                ? "Streaming to laptop: ON  \u00b7  tap to turn off for smoother graphics"
-                : "Streaming to laptop: OFF  \u00b7  tap to turn on";
     }
 
     private void trackJourney(S4Protocol.Status status) {
@@ -3553,7 +3558,7 @@ public class MainActivity extends Activity
             JSONObject root = new JSONObject();
             root.put("profile", active.id);
             root.put("profileName", active.name);
-            root.put("appVersion", BuildConfig.VERSION_NAME);
+            root.put("appVersion", getVersion());
             root.put("savedAt", System.currentTimeMillis());
 
             JSONArray list = new JSONArray();
@@ -4733,7 +4738,7 @@ public class MainActivity extends Activity
     }
 
     private void toast(String message) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         log(message);
     }
 
@@ -4930,7 +4935,7 @@ public class MainActivity extends Activity
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextColor(getColorCompat(R.color.primary));
         header.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(ClockSettings.createClock(this, 22));
+        header.addView(ClockView.createClock(this, 22));
         gameClock = null;   // the stopwatch lives in the vitals strip now
         if (controls != null) {
             header.addView(controls);
@@ -5142,21 +5147,10 @@ public class MainActivity extends Activity
         statusLine.addView(connectionBanner, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         // Diagnostics live at the bottom, out of the way until asked for.
-        diagnosticsToggle = button("Diagnostics");
-        diagnosticsToggle.setOnClickListener(v -> setDiagnosticsOpen(true));
         GradientDrawable diagBg = new GradientDrawable();
         diagBg.setColor(getColorCompat(R.color.surface_alt));
         diagBg.setCornerRadius(dp(8));
         diagBg.setStroke(Math.max(1, dp(1)), 0xFF2A3649);
-        diagnosticsToggle.setBackground(diagBg);
-        diagnosticsToggle.setTextSize(14);
-        diagnosticsToggle.setLetterSpacing(0.1f);
-        diagnosticsToggle.setTextColor(getColorCompat(R.color.text_secondary));
-        diagnosticsToggle.setMinHeight(0);
-        diagnosticsToggle.setMinimumHeight(0);
-        diagnosticsToggle.setPadding(dp(22), dp(8), dp(22), dp(8));
-        statusLine.addView(diagnosticsToggle, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams statusLineParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         statusLineParams.topMargin = dp(4);
@@ -5192,6 +5186,63 @@ public class MainActivity extends Activity
         stack.addView(pieceSummary, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         return stack;
+    }
+    private View buildSettings() {
+        settingsView = new SettingsView(this, new SettingsView.Host() {
+            @Override
+            public void onBack() {
+                showHome();
+            }
+
+            @Override
+            public void onCalibrate() {
+                openCalibrate();
+            }
+
+            @Override
+            public void onDiagnostics() {
+                setDiagnosticsOpen(true);
+            }
+
+            @Override
+            public boolean isStreamingEnabled() {
+                return Settings.isStreamingEnabled(MainActivity.this);
+            }
+
+            @Override
+            public void onStreamingChanged(boolean enabled) {
+                Settings.setStreamingEnabled(MainActivity.this, enabled);
+            }
+
+            @Override
+            public void onClockSettingsChanged() {
+                // Refresh retained screens as well as whichever screen is currently attached.
+                ClockView.refreshClocks(MainActivity.this, homeScreen);
+                ClockView.refreshClocks(MainActivity.this, instrumentsScreen);
+                ClockView.refreshClocks(MainActivity.this, settingsScreen);
+                ClockView.refreshClocks(MainActivity.this, screenHost);
+            }
+
+            @Override
+            public boolean isAutoUpdateEnabled() {
+                return Settings.isAutoUpdateEnabled(MainActivity.this);
+            }
+
+            @Override
+            public void onAutoUpdateChanged(boolean enabled) {
+                Settings.setAutoUpdateEnabled(MainActivity.this, enabled);
+            }
+
+            @Override
+            public void onCheckUpdatesNow() {
+                if (updater != null) {
+                    toast("Update check started");
+                    updater.checkNow(serverUrl);
+                }
+            }
+        });
+
+        return settingsView;
     }
 
     /* ---------- the GAUGES screen's look (3.30): helpers used only by buildInstruments ---------- */
@@ -5640,14 +5691,14 @@ public class MainActivity extends Activity
         titles.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Ergatta rower link  ·  v" + BuildConfig.VERSION_NAME);
+        subtitle.setText("Ergatta rower link  ·  v" + getVersion());
         subtitle.setTextColor(getColorCompat(R.color.text_faint));
         subtitle.setTextSize(10);
         titles.addView(subtitle);
 
         header.addView(titles, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(ClockSettings.createClock(this, 22));
+        header.addView(ClockView.createClock(this, 22));
 
         gaugesSessionChip = sessionChip();
         header.addView(gaugesSessionChip);
@@ -5692,6 +5743,17 @@ public class MainActivity extends Activity
         return header;
     }
 
+    private String getVersion(){
+        return getVersion(false);
+    }
+    private String getVersion(Boolean forceCode){
+        String version = BuildConfig.VERSION_NAME;
+        if (version.toLowerCase().contains("debug") || forceCode){
+            version += ".b" + BuildConfig.VERSION_CODE;
+        }
+        return version;
+    }
+
     private View buildConnectionBanner() {
         connectionBanner = new TextView(this);
         connectionBanner.setText("USB not connected. Tap Open in diagnostics.");
@@ -5730,8 +5792,8 @@ public class MainActivity extends Activity
 
         LinearLayout bottom = metricRow();
         strokeRateValue = addMetric(bottom, "STROKES/MIN", "0", false);
-        wattsValue = addMetric(bottom, "POWER", "0 W", false);
         strokesValue = addMetric(bottom, "STROKES", "0", false);
+        wattsValue = addMetric(bottom, "POWER", "0 W", false);
         workValue = addMetric(bottom, "WORK", "0 kJ", false);
         grid.addView(bottom, marginTop(dp(2)));
 
@@ -5816,14 +5878,14 @@ public class MainActivity extends Activity
         });
         panel.addView(autoConnectCheckBox);
 
-        CheckBox autoUploadCheckBox = new CheckBox(this);
-        autoUploadCheckBox.setText("Stream to laptop");
-        autoUploadCheckBox.setTextSize(12);
-        autoUploadCheckBox.setTextColor(getColorCompat(R.color.text_primary));
-        autoUploadCheckBox.setChecked(autoUpload);
-        autoUploadCheckBox.setOnCheckedChangeListener((v, checked) -> setStreaming(checked));
-        streamCheckBox = autoUploadCheckBox;
-        uploadControls.addView(autoUploadCheckBox, weightParams());
+//        CheckBox autoUploadCheckBox = new CheckBox(this);
+//        autoUploadCheckBox.setText("Stream to laptop");
+//        autoUploadCheckBox.setTextSize(12);
+//        autoUploadCheckBox.setTextColor(getColorCompat(R.color.text_primary));
+//        autoUploadCheckBox.setChecked(autoUpload);
+//        autoUploadCheckBox.setOnCheckedChangeListener((v, checked) -> setStreaming(checked));
+//        streamCheckBox = autoUploadCheckBox;
+//        uploadControls.addView(autoUploadCheckBox, weightParams());
 
         Button testUpload = button("Test");
         testUpload.setOnClickListener(v -> publishSimpleEvent("manual-test", true));
@@ -6726,7 +6788,7 @@ public class MainActivity extends Activity
     }
 
     private void publishRawBytes(String prefix, byte[] bytes) {
-        if (!autoUpload) {
+        if (!Settings.isStreamingEnabled(this)) {
             return;
         }
         try {
@@ -6752,7 +6814,7 @@ public class MainActivity extends Activity
     }
 
     private void publishRowingStatus(S4Protocol.Status status, boolean heartbeat) {
-        if (!autoUpload) {
+        if (!Settings.isStreamingEnabled(this)) {
             return;
         }
         try {
@@ -7216,7 +7278,7 @@ public class MainActivity extends Activity
     }
 
     private void publishEvent(String type, JSONObject payload, boolean force) throws JSONException {
-        if (!force && !autoUpload) {
+        if (!force && !Settings.isStreamingEnabled(this)) {
             return;
         }
 
@@ -7229,7 +7291,7 @@ public class MainActivity extends Activity
         JSONObject event = new JSONObject();
         event.put("type", type);
         event.put("clientTimeMs", System.currentTimeMillis());
-        event.put("appVersion", BuildConfig.VERSION_NAME);
+        event.put("appVersion", getVersion());
         event.put("androidSdk", Build.VERSION.SDK_INT);
         event.put("deviceModel", Build.MANUFACTURER + " " + Build.MODEL);
         event.put("payload", payload);

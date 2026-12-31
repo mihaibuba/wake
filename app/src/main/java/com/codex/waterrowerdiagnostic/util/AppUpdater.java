@@ -8,9 +8,11 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.os.Build;
+import android.text.TextUtils;
 
 import com.codex.waterrowerdiagnostic.BuildConfig;
 import com.codex.waterrowerdiagnostic.MainActivity;
+import com.codex.waterrowerdiagnostic.data.settings.Settings;
 
 import org.json.JSONObject;
 
@@ -66,6 +68,9 @@ public final class AppUpdater {
 
         /** A verified update is on disk; the activity decides whether now is a good moment. */
         void updateReady(int versionCode, String versionName);
+
+        void updateCheckCompleted(int serverVersionCode, String serverVersionName,
+                                  boolean updateAvailable, boolean manual, String error);
     }
 
     /**
@@ -133,15 +138,32 @@ public final class AppUpdater {
         });
     }
 
-    /** Asks the laptop whether there is a newer build and fetches it. Never throws; cheap if not. */
+    /** Automatic checks respect the Auto-update setting. */
     public void checkSoon(String laptopUrl) {
-        if (laptopUrl == null || laptopUrl.isEmpty() || checking) {
+        if (!Settings.isAutoUpdateEnabled(app)) {
             return;
         }
+        check(laptopUrl, false);
+    }
+
+    /** Explicitly requested checks are allowed even when Auto-update is disabled. */
+    public void checkNow(String laptopUrl) {
+        check(laptopUrl, true);
+    }
+
+    private void check(String laptopUrl, Boolean manual){
+        if (laptopUrl == null || laptopUrl.isEmpty() || checking) {
+            if (manual) {
+                host.updateCheckCompleted(0, "", false, true,
+                        TextUtils.isEmpty(laptopUrl) ? "Laptop URL is not set" : "A check is already running");
+            }
+            return;
+        }
+
         checking = true;
         net.execute(() -> {
             try {
-                check(laptopUrl);
+                checkVersion(laptopUrl, manual);;
             } catch (Throwable e) {
                 JSONObject o = new JSONObject();
                 try {
@@ -151,21 +173,24 @@ public final class AppUpdater {
                     // reporting only
                 }
                 report(o);
+                host.updateCheckCompleted(0, "", false, manual, String.valueOf(e.getMessage()));
             } finally {
                 checking = false;
             }
         });
     }
 
-    private void check(String laptopUrl) throws Exception {
+    private void checkVersion(String laptopUrl, Boolean manual) throws Exception {
         JSONObject v = new JSONObject(new String(get(laptopUrl + "/downloads/version.json", 64 * 1024),
                 StandardCharsets.UTF_8));
         int code = v.optInt("versionCode", 0);
         String name = v.optString("versionName", "");
         if (code <= BuildConfig.VERSION_CODE) {
+            host.updateCheckCompleted(code, name, false, manual, null);
             return;
         }
         if (code == readyCode && readyFile != null && readyFile.isFile()) {
+            host.updateCheckCompleted(code, name, true, manual, null);
             host.updateReady(code, name);
             return;
         }
@@ -194,6 +219,7 @@ public final class AppUpdater {
         readyFile = target;
         readyName = name;
         readyCode = code;
+        host.updateCheckCompleted(code, name, true, manual, null);
         JSONObject o = new JSONObject();
         o.put("stage", "downloaded");
         o.put("from", BuildConfig.VERSION_CODE);
